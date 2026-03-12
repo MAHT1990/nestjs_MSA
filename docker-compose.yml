@@ -1,0 +1,188 @@
+# =============================================================================
+# docker-compose.yml - NestJS MSA 로컬 개발 환경
+#
+# 서비스 구성 (총 5개, NFR-001 6개 이하 충족):
+#   - api-gateway    : 외부 HTTP 진입점 (포트 3000 외부 노출)
+#   - user-service   : 사용자 도메인 마이크로서비스 (TCP, 내부)
+#   - product-service: 상품 도메인 마이크로서비스 (TCP, 내부)
+#   - order-service  : 주문 도메인 마이크로서비스 (TCP, 내부)
+#   - redis          : 이벤트 브로커 / 캐시
+#
+# 실행:
+#   docker compose up --build          # 전체 기동
+#   docker compose up user-service     # 특정 서비스만 기동
+#   docker compose down                # 전체 종료
+#   docker compose down -v             # 종료 + 볼륨 삭제
+# =============================================================================
+
+name: nestjs-msa
+
+# ---------------------------------------------------------------------------
+# 공통 빌드 설정 (YAML 앵커)
+# 각 앱 서비스는 이 설정을 extends하여 APP_NAME만 다르게 지정한다.
+# ---------------------------------------------------------------------------
+x-app-common: &app-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - .env
+  networks:
+    - msa-network
+  restart: unless-stopped
+
+services:
+  # ---------------------------------------------------------------------------
+  # Redis - 이벤트 브로커 / 캐시
+  # 다른 서비스들이 기동되기 전에 반드시 healthy 상태여야 한다.
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: msa-redis
+    expose:
+      - "6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - msa-network
+    restart: unless-stopped
+    # 헬스체크: redis-cli ping이 성공하면 healthy
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # user-service - 사용자 도메인 마이크로서비스 (TCP Transport)
+  # Redis 이벤트 버스를 사용하므로 Redis가 healthy 상태여야 기동된다.
+  # ---------------------------------------------------------------------------
+  user-service:
+    <<: *app-common
+    container_name: msa-user-service
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_NAME: user-service
+    environment:
+      APP_PORT: 3001
+      REDIS_HOST: redis
+    expose:
+      - "3001"
+    volumes:
+      # SQLite DB 파일을 호스트 볼륨에 영속 저장
+      - user-db-data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # product-service - 상품 도메인 마이크로서비스 (TCP Transport)
+  # ---------------------------------------------------------------------------
+  product-service:
+    <<: *app-common
+    container_name: msa-product-service
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_NAME: product-service
+    environment:
+      APP_PORT: 3002
+      REDIS_HOST: redis
+    expose:
+      - "3002"
+    volumes:
+      - product-db-data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # order-service - 주문 도메인 마이크로서비스 (TCP Transport)
+  # 주문은 사용자/상품 서비스에 의존하므로 두 서비스 기동 후 실행된다.
+  # 단, NFR-005(서비스 독립 기동)를 위해 service_healthy 대신 service_started를
+  # 사용한다 — user/product 서비스가 내려가도 order-service 자체는 기동 가능.
+  # ---------------------------------------------------------------------------
+  order-service:
+    <<: *app-common
+    container_name: msa-order-service
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_NAME: order-service
+    environment:
+      APP_PORT: 3003
+      REDIS_HOST: redis
+      USER_SERVICE_HOST: user-service
+      PRODUCT_SERVICE_HOST: product-service
+    expose:
+      - "3003"
+    volumes:
+      - order-db-data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+      user-service:
+        condition: service_started
+      product-service:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # api-gateway - 외부 HTTP 진입점
+  # 모든 마이크로서비스가 기동된 후 시작된다.
+  # 포트 3000을 호스트에 노출하여 클라이언트가 접근할 수 있도록 한다.
+  # ---------------------------------------------------------------------------
+  api-gateway:
+    <<: *app-common
+    container_name: msa-api-gateway
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_NAME: api-gateway
+    environment:
+      APP_PORT: 3000
+      REDIS_HOST: redis
+      # Docker 내부 서비스명으로 마이크로서비스에 접근
+      USER_SERVICE_HOST: user-service
+      PRODUCT_SERVICE_HOST: product-service
+      ORDER_SERVICE_HOST: order-service
+    ports:
+      # 호스트 3000 → 컨테이너 3000 (유일하게 외부에 노출되는 포트)
+      - "3000:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      user-service:
+        condition: service_started
+      product-service:
+        condition: service_started
+      order-service:
+        condition: service_started
+
+# ---------------------------------------------------------------------------
+# 네트워크
+# 모든 서비스는 msa-network 내부 네트워크를 통해 서비스명으로 통신한다.
+# ---------------------------------------------------------------------------
+networks:
+  msa-network:
+    name: msa-network
+    driver: bridge
+
+# ---------------------------------------------------------------------------
+# 볼륨 - 데이터 영속성
+# 컨테이너가 재시작되어도 SQLite DB 파일과 Redis 데이터가 유지된다.
+# ---------------------------------------------------------------------------
+volumes:
+  redis-data:
+    name: msa-redis-data
+  user-db-data:
+    name: msa-user-db-data
+  product-db-data:
+    name: msa-product-db-data
+  order-db-data:
+    name: msa-order-db-data
